@@ -1,0 +1,34 @@
+name: Tests Python
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ["3.11", "3.13"]
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Installer le projet et les outils de test
+        run: python -m pip install -e ".[dev]"
+      - name: Vérifier les dépendances
+        run: python -m pip check
+      - name: Vérifier le code
+        run: python -m ruff check .
+      - name: Vérifier le format
+        run: python -m ruff format --check .
+      - name: Tester
+        run: python -m pytest -q
