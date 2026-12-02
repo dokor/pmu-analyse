@@ -1,0 +1,1 @@
+"""Modèles et persistance SQLite."""

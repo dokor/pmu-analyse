@@ -1,67 +1,103 @@
-import logging
-from datetime import datetime
+"""Écritures dans la transaction fournie par l'appelant."""
 
-from sqlalchemy.orm import sessionmaker
-from database.setup_database import engine, Hippodrome, Pays, Reunion, Course
+from copy import deepcopy
+
+from sqlalchemy import select
+
+from database.setup_database import Course, Hippodrome, Participant, Pays, Reunion
 
 
-def save_pays(pays_data):
-    Session = sessionmaker(bind=engine)
-    session = Session()
-    existing_pays = session.query(Pays).filter_by(code=pays_data.get('code')).first()
-    if not existing_pays:
-        pays_obj = Pays(**pays_data)
-        session.add(pays_obj)
-        logging.info("Saving pays data")
-    session.commit()
+def _attributes(model, data):
+    return {
+        column.name: data[column.name]
+        for column in model.__table__.columns
+        if column.name != "id" and column.name in data
+    }
 
-def save_hippodrome(hippodrome_data):
-    Session = sessionmaker(bind=engine)
-    session = Session()
-    existing_hippodrome = session.query(Hippodrome).filter_by(code=hippodrome_data.get('code')).first()
-    if not existing_hippodrome:
-        hippodrome_obj = Hippodrome(**hippodrome_data)
-        session.add(hippodrome_obj)
-        logging.info("Saving hippodrome data")
-    session.commit()
 
-def save_reunions(reunion_data):
-    Session = sessionmaker(bind=engine)
-    session = Session()
-    existing_reunion = (session.query(Reunion)
-                        .filter_by(
-        dateReunion=reunion_data.get('dateReunion'),
-        numOfficiel=reunion_data.get('numOfficiel')
-    ).first())
-    if not existing_reunion:
-        reunion_data.pop('hippodrome', None)
-        reunion_data.pop('pays', None)
-        reunion_data.pop('courses', None)
-        reunion_obj = Reunion(**reunion_data, hippodrome_code=reunion_data.get('hippodrome', {}).get('code'), pays_code=reunion_data.get('pays', {}).get('code'))
-        session.add(reunion_obj)
-        logging.info("Saving reunion data")
-    session.commit()
+def _update(obj, values):
+    for key, value in values.items():
+        setattr(obj, key, value)
+    return obj
 
-def save_courses(courses_data):
-    Session = sessionmaker(bind=engine)
-    session = Session()
 
-    for course_data in courses_data:
-        course_data['heureDepart'] = datetime.utcfromtimestamp(course_data['heureDepart'] / 1000.0)
-        existing_course = (session.query(Course).filter_by(
-            heureDepart=course_data.get('heureDepart'),
-            numReunion=course_data.get('numReunion'),
-            numOrdre=course_data.get('numOrdre')
-        ).first())
-        if not existing_course:
-            hipodrome_code = course_data.get('hippodrome', {}).get('codeHippodrome')
-            # Définissez une liste des noms d'attributs valides de la classe Course
-            valid_attributes = [attr.name for attr in Course.__table__.columns]
+def _save_reference(session, model, data):
+    code = data.get("code")
+    if not isinstance(code, str) or not code.strip():
+        raise ValueError(f"Code manquant pour {model.__name__}")
+    obj = session.get(model, code)
+    if obj is None:
+        obj = model(code=code)
+        session.add(obj)
+    return _update(obj, _attributes(model, data))
 
-            # Créez un nouveau dictionnaire avec seulement les attributs valides
-            filtered_course_data = {key: value for key, value in course_data.items() if key in valid_attributes}
 
-            course_obj = Course(**filtered_course_data, hippodrome_code=hipodrome_code)
-            session.add(course_obj)
-            logging.info("Saving Course data")
-            session.commit()
+def save_pays(session, pays_data):
+    return _save_reference(session, Pays, pays_data)
+
+
+def save_hippodrome(session, hippodrome_data):
+    return _save_reference(session, Hippodrome, hippodrome_data)
+
+
+def save_reunions(session, reunion_data):
+    values = _attributes(Reunion, reunion_data)
+    reunion = session.scalar(
+        select(Reunion).filter_by(
+            jourReunion=values["jourReunion"], numOfficiel=values["numOfficiel"]
+        )
+    )
+    if reunion is None:
+        reunion = Reunion()
+        session.add(reunion)
+    _update(reunion, values)
+    session.flush()
+    return reunion
+
+
+def save_courses(session, reunion, courses_data):
+    courses = []
+    seen = set()
+    for data in courses_data:
+        number = data["numOrdre"]
+        if number in seen:
+            raise ValueError(f"Numéro de course dupliqué : {number}")
+        seen.add(number)
+        course = session.scalar(select(Course).filter_by(reunion_id=reunion.id, numOrdre=number))
+        if course is None:
+            # Rattrapage des anciennes courses nocturnes non rattachées par la migration.
+            course = session.scalar(
+                select(Course).filter_by(
+                    reunion_id=None,
+                    numReunion=reunion.numOfficiel,
+                    numOrdre=number,
+                    heureDepart=data["heureDepart"],
+                    hippodrome_code=data["hippodrome_code"],
+                )
+            )
+        if course is None:
+            course = Course()
+            session.add(course)
+        values = _attributes(Course, data)
+        values["reunion_id"] = reunion.id
+        values["numReunion"] = reunion.numOfficiel
+        _update(course, values)
+        courses.append(course)
+    session.flush()
+    return courses
+
+
+def save_participants(session, course, participants_data):
+    seen = set()
+    for data in participants_data:
+        number = data.get("numPmu")
+        if type(number) is not int or number < 1 or number in seen:
+            raise ValueError(f"Numéro de participant invalide ou dupliqué : {number}")
+        seen.add(number)
+        participant = session.scalar(
+            select(Participant).filter_by(course_id=course.id, numPmu=number)
+        )
+        if participant is None:
+            participant = Participant(course_id=course.id, numPmu=number)
+            session.add(participant)
+        participant.data = deepcopy(data)
